@@ -112,3 +112,43 @@ export const realAlarm = {
   }
  }
 };
+
+export const realRecovery = {
+ async test(_ctrl,env){
+  const receiver=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
+  const keys={
+   p256dh:base64url(await crypto.subtle.exportKey('raw',receiver.publicKey)),
+   auth:base64url(crypto.getRandomValues(new Uint8Array(16)))
+  };
+  const now=Date.now(),due=now+350,reportDay=new Date(now).toISOString().slice(0,10);
+  const job={id:reportDay+'-daily',due,until:due+1400};
+  const future={id:reportDay+'-incomplete',due:due+180000,until:due+240000};
+  const send=(method,body)=>worker.fetch(new Request('https://relay.workers.dev/v1/device/'+'e'.repeat(32),{
+   method,headers:{Origin:env.APP_ORIGIN,Authorization:'Bearer '+env.PAIRING_KEY},body:body&&JSON.stringify(body)
+  }),env).then(res=>res.json());
+  const submit=(kind,jobs,recovery=[])=>send('PUT',{
+   report:true,reportDay,jobs,recovery,subscription:{endpoint:'https://fcm.googleapis.com/fcm/send/'+kind,keys}
+  });
+  const poll=async predicate=>{
+   const end=Date.now()+10000;
+   let result;
+   while(Date.now()<end){
+    result=await send('GET');
+    if(predicate(result))return result;
+    await new Promise(resolve=>setTimeout(resolve,100));
+   }
+   throw Error('Actual Durable Object timer did not reach expected outcome: '+JSON.stringify(result));
+  };
+  if((await submit('daily-expired',[job,future])).alarm!==due)throw Error('Original alarm not armed.');
+  const expired=await poll(report=>report.last?.status==='subscription-expired');
+  if(expired.last.http!==410||expired.queued!==0)throw Error('Failed endpoint did not stop original queue.');
+  await new Promise(resolve=>setTimeout(resolve,Math.max(1,job.until-Date.now()+25)));
+  const candidates=[{...job,recoveryUntil:future.due}];
+  if(!(await submit('daily-expired',[future],candidates)).subscriptionExpired)throw Error('Dead endpoint was accepted.');
+  const resumed=await submit('daily',[future],candidates);
+  if(!resumed.today?.daily?.catchUp||resumed.queued!==2)throw Error('Catch-up was not armed on the fresh endpoint.');
+  await poll(report=>report.last?.status==='accepted'&&report.last.catchUp);
+  const confirmed=await submit('daily',[future],candidates);
+  if(!confirmed.today?.daily?.alreadySent||!confirmed.today?.incomplete?.queued||confirmed.queued!==1)throw Error('Repaired reminder was queued twice or future reminder was lost.');
+ }
+};
