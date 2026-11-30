@@ -287,3 +287,128 @@ test('Worker re-arms only the edited later time, then suppresses repeats and pre
  await device.alarm();
  assert.equal(count,1);
 });
+
+test('same-local-day recovery candidates stop at the next enabled reminder or midnight',async()=>{
+ const {reminderPlan}=await import('../assets/push-reminders.mjs');
+ const state={settings:{...settings,dailyTime:'11:00'},challenges:[active]};
+ const noon=reminderPlan(state,date(27,12));
+ assert.deepEqual(noon.recovery,[{id:'2026-11-27-daily',due:+date(27,11),until:+date(27,11,15),recoveryUntil:+date(27,20)}]);
+ assert.equal(noon.jobs.some(j=>j.id==='2026-11-27-daily'),false);
+ const evening=reminderPlan(state,date(27,20,30));
+ assert.deepEqual(evening.recovery.map(j=>j.id),['2026-11-27-incomplete']);
+ assert.equal(evening.recovery[0].recoveryUntil,+date(28,0));
+ assert.deepEqual(reminderPlan({...state,challenges:[{...active,days:[{day:29,completed:true}]}]},date(27,20,30)).recovery,[]);
+ assert.deepEqual(reminderPlan(state,date(28,0)).recovery,[]);
+ assert.deepEqual(reminderPlan({...state,challenges:[{...active,status:'paused'}]},date(27,12)).recovery,[]);
+ assert.deepEqual(reminderPlan({...state,settings:{...state.settings,notifications:false}},date(27,12)).recovery,[]);
+});
+
+function recoveryFixture(){
+ const map=new Map();let alarm;
+ const storage={get:async k=>map.get(k),put:async(k,v)=>{map.set(k,structuredClone(v));},delete:async k=>map.delete(k),getAlarm:async()=>alarm??null,setAlarm:async n=>{alarm=n;},deleteAlarm:async()=>{alarm=null;}};
+ const device=new ChallengeReminders({storage},env);
+ const relayEnv={...env,REMINDERS:{idFromName:x=>x,get:()=>({fetch:(url,opt)=>device.fetch(new Request(url,opt))})}};
+ const request=(body,method='PUT')=>worker.fetch(new Request('https://mock.workers.dev/v1/device/'+'c'.repeat(32),{
+  method,headers:{Origin:env.APP_ORIGIN,Authorization:'Bearer '+env.PAIRING_KEY},body:body?JSON.stringify(body):undefined
+ }),relayEnv).then(r=>r.json());
+ return {map,device,request};
+}
+test('provider 410 quarantines the exact endpoint; restoring in the same local day catches up once and retains future work',async()=>{
+ const {device,map,request}=recoveryFixture(),native=globalThis.fetch,priorNow=Date.now;
+ const pushes=[],restore={...subscription,endpoint:subscription.endpoint+'-updated'};
+ let time=Date.parse('2026-11-30T16:00:30Z');Date.now=()=>time;
+ globalThis.fetch=async req=>{
+  const payload=decrypt(await req.arrayBuffer());
+  pushes.push({kind:payload.kind,endpoint:req.url,ttl:Number(req.headers.get('TTL'))});
+  return new Response(null,{status:req.url===subscription.endpoint?410:201});
+ };
+ const due=Date.parse('2026-11-30T16:00:00Z'),reportDay='2026-11-30';
+ const daily={id:reportDay+'-daily',due,until:due+15*60000};
+ const evening={id:reportDay+'-incomplete',due:due+9*3600000,until:due+9*3600000+15*60000};
+ const candidate={...daily,recoveryUntil:evening.due};
+ const put=(sub,jobs,recovery)=>request({subscription:sub,jobs,recovery,report:true,reportDay});
+ try{
+  assert.equal((await put(subscription,[daily,evening])).queued,2);
+  await device.alarm();
+  const failure=(await request(null,'GET')).last;
+  assert.equal(failure.http,410);assert.equal(failure.status,'subscription-expired');assert.equal(map.has('plan'),false);assert.notEqual(map.get('subscriptionFailure').endpoint,subscription.endpoint);
+  time=due+60*60000;
+  const blocked=await put(subscription,[evening],[candidate]);
+  assert.equal(blocked.subscriptionExpired,true);assert.equal(blocked.today.daily.alreadySent,false);assert.equal(blocked.queued,0);
+  const restored=await put(restore,[evening],[candidate]);
+  assert.equal(restored.repairedPreviousSubscription,true);assert.equal(restored.today.daily.catchUp,true);assert.equal(restored.today.incomplete.due,evening.due);
+  const expiry=map.get('plan').jobs[0].until;time+=1000;
+  assert.equal((await put(restore,[evening],[candidate])).today.daily.catchUp,true);
+  assert.equal(map.get('plan').jobs[0].until,expiry); // Resuming again cannot extend the catch-up window.
+  await put(subscription,[evening],[candidate]); // Older tab may still try the rejected endpoint.
+  assert.equal(map.get('plan').subscription.endpoint,restore.endpoint);
+  await device.alarm();
+  const next=await put(restore,[evening],[candidate]);
+  assert.equal(next.last.status,'accepted');assert.equal(next.last.catchUp,true);assert.equal(next.today.daily.alreadySent,true);assert.equal(next.today.incomplete.queued,true);
+  await device.alarm();
+  assert.deepEqual(pushes.map(({endpoint,kind})=>[kind,endpoint]),[['daily',subscription.endpoint],['daily',restore.endpoint]]);
+  assert.ok(pushes[1].ttl>0&&pushes[1].ttl<=900);
+ }finally{globalThis.fetch=native;Date.now=priorNow;}
+});
+
+test('migrates historical 410 only when date, kind, and exact original time match and it was not sent',async()=>{
+ const {device,map,request}=recoveryFixture(),native=globalThis.fetch,priorNow=Date.now;
+ const now=Date.parse('2026-11-30T17:00:00Z'),due=now-3600000,reportDay='2026-11-30';Date.now=()=>now;
+ globalThis.fetch=async()=>new Response(null,{status:201});
+ const job={id:reportDay+'-daily',due,until:due+900000,recoveryUntil:now+3600000};
+ const last={status:'subscription-expired',http:410,kind:'daily',at:due,due};
+ const put=(recovery,day=reportDay)=>request({subscription,jobs:[],recovery,reportDay:day,report:true});
+ try{
+  map.set('lastDelivery',last);
+  assert.equal((await put([{...job,due:due+60000}])).queued,0); // time edited or new time zone
+  assert.equal((await put([{...job,id:'2026-11-29-daily'}])).queued,0);
+  assert.equal((await put([{...job,recoveryUntil:now}])).queued,0);
+  assert.equal((await put([{...job,id:reportDay+'-incomplete'}])).queued,0);
+  assert.equal((await put([])).queued,0);
+  assert.equal((await put([job])).today.daily.catchUp,true);
+  await device.alarm();
+  assert.equal((await put([job])).today.daily.alreadySent,true);
+  assert.equal((await put([job])).queued,0);
+ }finally{globalThis.fetch=native;Date.now=priorNow;}
+});
+
+test('ordinary sync replaces the provider-rejected browser endpoint without dropping pairing',async()=>{
+ const {CONFIG_KEY,reconcile,statusMessage}=await import('../assets/push-reminders.mjs');
+ const globals=new Map(),calls=[];
+ function mock(key,value){globals.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{value,configurable:true,writable:true});}
+ const id='f'.repeat(32),key='f'.repeat(64),config={id,key,url:'https://example.workers.dev',publicKey:env.VAPID_PUBLIC_KEY};
+ const map=new Map([[CONFIG_KEY,JSON.stringify(config)]]);
+ const scope='https://shieldss.github.io/30-Days-Of/';
+ const state={settings:{...settings,dailyTime:'11:00'},challenges:[{...active,startDate:'2026-11-30',startingDay:1}]};
+ const OriginalDate=Date;
+ const now=new Date(2026,10,30,12);
+ class FixedDate extends OriginalDate{constructor(...args){super(...(args.length?args:[+now]));}static now(){return +now;}}
+ let unsubscribe=0,subscribe=0;
+ const mkSub=path=>({toJSON:()=>({...subscription,endpoint:subscription.endpoint+'/'+path}),unsubscribe:async()=>{unsubscribe++;current=null;return true;}});
+ let current=mkSub('expired');
+ mock('Date',FixedDate);
+ mock('localStorage',{getItem:k=>map.get(k),setItem:(k,v)=>map.set(k,v)});
+ mock('location',{href:scope+'#settings'});
+ mock('PushManager',class{});mock('isSecureContext',true);mock('Notification',{permission:'granted'});
+ mock('navigator',{onLine:true,serviceWorker:{getRegistration:async url=>{
+  assert.equal(url,scope);
+  return {scope,active:{},pushManager:{getSubscription:async()=>current,subscribe:async()=>{
+   subscribe++;return current=mkSub('repaired');
+  }}};
+ }}});
+ mock('fetch',async(url,opt)=>{
+  assert.equal(url,config.url+'/v1/device/'+id);assert.equal(opt.headers.Authorization,'Bearer '+key);
+  const raw=JSON.parse(opt.body);calls.push(raw);
+  assert.equal(raw.recovery[0].id,'2026-11-30-daily');
+  if(raw.subscription.endpoint.endsWith('/expired'))return Response.json({queued:0,next:null,subscriptionExpired:true,serverTime:+now});
+  return Response.json({queued:raw.jobs.length+1,next:{kind:'daily',due:raw.recovery[0].due,catchUp:true},alarm:+now,serverTime:+now});
+ });
+ try{
+  await reconcile(()=>state); // Same no-force path called on open/visibility change.
+  assert.equal(unsubscribe,1);assert.equal(subscribe,1);assert.equal(calls.length,2);
+  assert.equal(JSON.parse(map.get(CONFIG_KEY)).id,id);
+  assert.match(statusMessage(),/Browser subscription restored/);
+  assert.match(statusMessage(),/catch-up due now/);
+  await reconcile(()=>state);assert.equal(calls.length,2); // No extra immediate retry.
+ }finally{for(const [k,desc] of globals)if(desc)Object.defineProperty(globalThis,k,desc);else delete globalThis[k];}
+});

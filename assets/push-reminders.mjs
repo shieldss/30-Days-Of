@@ -29,11 +29,12 @@ export const deviceTimeZone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone
 const formattedDue=due=>new Date(due).toLocaleString([], {
  weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'
 });
-export function reminderSchedule(state,now=new Date()){
- const s=state.settings||{}, result=[];
- if(!s.notifications)return result;
+export function reminderPlan(state,now=new Date()){
+ const s=state.settings||{},jobs=[],recovery=[],reportDay=localDate(now);
+ const plan={jobs,recovery,reportDay};
+ if(!s.notifications)return plan;
  const active=(state.challenges||[]).filter(c=>c.status==='active'&&c.reminders!==false&&/^\d{4}-\d{2}-\d{2}$/.test(c.startDate)&&Number(c.startingDay)>=1&&Number(c.startingDay)<=30).map(c=>({...c,startOrdinal:ordinal(...c.startDate.split('-').map(Number))}));
- if(!active.length)return result;
+ if(!active.length)return plan;
  for(let offset=0;offset<30;offset++){
   const noon=new Date(now.getFullYear(),now.getMonth(),now.getDate()+offset,12),date=localDate(noon);
   const thisDay=ordinal(noon.getFullYear(),noon.getMonth()+1,noon.getDate());
@@ -42,17 +43,26 @@ export function reminderSchedule(state,now=new Date()){
   const due=(time,kind)=>{
    if(!validTime(time)||s[kind==='daily'?'lastDaily':'lastIncomplete']===date)return;
    const timestamp=localReminderTime(noon,time);
-   const end=Math.min(timestamp+LATE,+new Date(noon.getFullYear(),noon.getMonth(),noon.getDate()+1));
-   if(end<=+now||end<=timestamp)return;
+   const midnight=+new Date(noon.getFullYear(),noon.getMonth(),noon.getDate()+1);
+   const end=Math.min(timestamp+LATE,midnight);
+   if(end<=timestamp)return;
    const edit=s[kind==='daily'?'dailyTimeEdit':'incompleteTimeEdit'];
    const changed=offset===0&&edit?.date===date&&edit.time===time&&Number.isSafeInteger(edit.at)&&edit.at<timestamp;
-   result.push({id:date+'-'+kind,due:timestamp,until:end,...(changed?{rescheduledAt:edit.at}:{})});
+   const job={id:date+'-'+kind,due:timestamp,until:end,...(changed?{rescheduledAt:edit.at}:{})};
+   if(end>+now){jobs.push(job);return;}
+   // Only today's previously due, still-eligible reminder may be considered
+   // for repair. The Worker also requires a matching failed 404/410 delivery.
+   const nextReminder=kind==='daily'&&s.incompleteReminder?localReminderTime(noon,s.incompleteTime):NaN;
+   const recoveryUntil=nextReminder>timestamp?Math.min(midnight,nextReminder):midnight;
+   if(offset===0&&recoveryUntil>+now)recovery.push({...job,recoveryUntil});
   };
   if(s.dailyReminder)due(s.dailyTime,'daily');
   if(s.incompleteReminder&&scheduled.some(([c,d])=>!c.days?.some(x=>Number(x.day)===d&&(x.completed||x.skipped))))due(s.incompleteTime,'incomplete');
  }
- return result.sort((a,b)=>a.due-b.due||a.id.localeCompare(b.id));
+ jobs.sort((a,b)=>a.due-b.due||a.id.localeCompare(b.id));
+ return plan;
 }
+export const reminderSchedule=(state,now)=>reminderPlan(state,now).jobs;
 export function pushOrigin(raw){
  let u;try{u=new URL(String(raw).trim());}catch{throw Error('Enter the HTTPS address of your 30 Days of… Worker.');}
  if(u.protocol!=='https:'||!u.hostname.endsWith('.workers.dev')||u.port||u.username||u.password||u.pathname!=='/'||u.search||u.hash)
@@ -78,13 +88,17 @@ async function api(c,path,method='GET',body){
  return res;
 }
 const path=c=>'/v1/device/'+c.id;
-let tail=Promise.resolve(),last='',message='',listener=()=>{};
+let tail=Promise.resolve(),last='',nextCheck=0,repairAfter=0,message='',listener=()=>{};
 const queue=fn=>{const next=tail.then(fn);tail=next.catch(()=>{});return next;};
 const status=s=>{message=s;listener();};
 export const onStatus=cb=>{listener=cb;};
 export const statusMessage=()=>message;
-const send=(c,sub,jobs)=>api(c,path(c),'PUT',{subscription:sub.toJSON(),jobs,report:true,reportDay:localDate(new Date())});
-const fingerprint=(c,subscription,jobs)=>JSON.stringify([c.id,subscription,jobs]);
+const send=(c,sub,plan)=>api(c,path(c),'PUT',{subscription:sub.toJSON(),...plan,report:true});
+const fingerprint=(c,subscription,plan)=>JSON.stringify([c.id,subscription,plan]);
+function checkAfter(report){
+ const due=report?.next?.retryAt??report?.next?.due;
+ return Number.isSafeInteger(due)?Math.max(due+30000,Date.now()+60000):0;
+}
 function serverKey(config){
  if(config.app!=='thirty-days-of')throw Error('This is not the 30 Days of… reminder server. Use the separate Worker URL, not Fuel & Flow’s.');
  if(!/^[A-Za-z0-9_-]{87}$/.test(config.publicKey||''))throw Error('The server push key is invalid.');
@@ -98,13 +112,28 @@ async function configuredKey(c){
  if(current?.id===c.id&&!current.deleting)put({...current,publicKey:remote.publicKey});
  return key;
 }
-async function nativeSubscription(reg,c){
+async function nativeSubscription(reg,c,rejected=null){
  const current=await reg.pushManager.getSubscription();
- if(current)return {sub:current,recovered:false};
+ const endpoint=sub=>sub?.toJSON()?.endpoint;
+ if(current&&endpoint(current)!==rejected)return {sub:current,recovered:Boolean(rejected)};
  if(await reg.pushManager.permissionState?.({userVisibleOnly:true})==='denied')
   throw Error('Background push permission is blocked. Allow notifications for this app in your browser, then tap Sync now.');
  const key=await configuredKey(c);let sub;
- try{sub=await reg.pushManager.subscribe({applicationServerKey:key,userVisibleOnly:true});}
+ try{
+  if(current){
+   // The Worker confirmed this exact endpoint returned 404/410. A second
+   // tab may have renewed it since; never unsubscribe a different endpoint.
+   const latest=await reg.pushManager.getSubscription();
+   if(latest&&endpoint(latest)!==rejected)return {sub:latest,recovered:true};
+   if(latest){
+    await latest.unsubscribe();
+    const remaining=await reg.pushManager.getSubscription();
+    if(remaining&&endpoint(remaining)!==rejected)return {sub:remaining,recovered:true};
+   }
+  }
+  sub=await reg.pushManager.subscribe({applicationServerKey:key,userVisibleOnly:true});
+  if(!sub||endpoint(sub)===rejected)throw Error('The returned endpoint is still expired.');
+ }
  catch{throw Error('The browser did not restore its push subscription. Open the installed app or Chrome directly and tap Sync now. If it still fails, reconnect push using the existing Worker and key. Your challenges are safe.');}
  return {sub,recovered:true};
 }
@@ -123,7 +152,7 @@ export async function connect(rawUrl,rawKey,getState){
   if(sub&&(old.length!==keyBytes.length||old.some((x,i)=>x!==keyBytes[i]))){await sub.unsubscribe();sub=null;}
   if(!sub){sub=await reg.pushManager.subscribe({applicationServerKey:keyBytes,userVisibleOnly:true});created=true;}
   const state=await getState();
-  try{const jobs=reminderSchedule(state),reply=await send(c,sub,jobs),report=await receipt(reply);put(c);last=fingerprint(c,sub.toJSON(),jobs);status(syncMessage(jobs,report));}
+  try{const plan=reminderPlan(state),reply=await send(c,sub,plan),report=await receipt(reply);put(c);last=fingerprint(c,sub.toJSON(),plan);nextCheck=checkAfter(report);status(syncMessage(plan.jobs,report));}
   catch(err){if(created)await sub.unsubscribe().catch(()=>{});throw err;}
  });
 }
@@ -137,21 +166,36 @@ export function reconcile(getState,{force=false}={}){
     const reg=await registration(),sub=await reg.pushManager.getSubscription();
     if(sub)await sub.unsubscribe();
     for(const n of await reg.getNotifications())if(n.tag.startsWith('30-days-reminder'))n.close();
-    await api(c,path(c),'DELETE');localStorage.removeItem(CONFIG_KEY);last='';status('Push disconnected.');return;
+    await api(c,path(c),'DELETE');localStorage.removeItem(CONFIG_KEY);last='';nextCheck=repairAfter=0;status('Push disconnected.');return;
    }
-   const jobs=reminderSchedule(state);
-   if(!state.settings.notifications&&jobs.length===0){ // Cancel immediately when reminders or app data are turned off.
+   let plan=reminderPlan(state);
+   if(!state.settings.notifications){ // Cancel immediately when reminders or app data are turned off.
     const paused='paused:'+c.id;
     if(force||last!==paused)await api(c,path(c),'DELETE');
-    last=paused;status('Push reminders are paused on this device ('+deviceTimeZone()+').');return;
+    last=paused;nextCheck=repairAfter=0;status('Push reminders are paused on this device ('+deviceTimeZone()+').');return;
    }
    if(Notification.permission!=='granted')throw Error('Notifications are blocked. Allow them for 30 Days of… in browser settings, then tap Sync now.');
-   const {sub,recovered}=await nativeSubscription(await registration(),c);
-   const fp=fingerprint(c,sub.toJSON(),jobs);
-   if(!force&&!recovered&&last===fp)return;
-   const reply=await send(c,sub,jobs);
-   const report=await receipt(reply);last=fp;
-   status((recovered?'Browser subscription restored. ':'')+syncMessage(jobs,report));
+   const reg=await registration();
+   let {sub,recovered}=await nativeSubscription(reg,c);
+   let fp=fingerprint(c,sub.toJSON(),plan);
+   if(!force&&!recovered&&last===fp&&(!nextCheck||Date.now()<nextCheck))return;
+   let report=await receipt(await send(c,sub,plan));
+   if(report?.subscriptionExpired===true&&(force||Date.now()>=repairAfter)){
+    repairAfter=Date.now()+5*60000;
+    ({sub,recovered}=await nativeSubscription(reg,c,sub.toJSON().endpoint));
+    // Re-read settings and local time after asynchronous restore. The user
+    // may have completed, paused, or changed the reminder while it ran.
+    const fresh=await getState(),current=getConfig();
+    if(!fresh.settings.notifications||current?.id!==c.id||current?.deleting)return;
+    plan=reminderPlan(fresh);
+    fp=fingerprint(c,sub.toJSON(),plan);
+    report=await receipt(await send(c,sub,plan));
+   }
+   last=fp;
+   nextCheck=report?.subscriptionExpired===true?Math.max(repairAfter,Date.now()+60000):checkAfter(report);
+   if(report?.subscriptionExpired!==true)repairAfter=0;
+   const fixed=recovered&&report?.subscriptionExpired!==true;
+   status((fixed?'Browser subscription restored. ':'')+syncMessage(plan.jobs,fixed&&report?{...report,repairedPreviousSubscription:true}:report));
   }catch(err){status(navigator.onLine===false?'Not synced while offline. Reopen the app online to send changes.':err.message);}
  });
 }
@@ -182,19 +226,20 @@ export function syncMessage(jobs,report=null){
   return 'Schedule submitted. This older Worker can’t confirm the alarm. Next on this device: '+kindName(next.id.split('-').at(-1))+' at '+formattedDue(next.due)+'.'+timezone;
  }
  let text;
- if(!report.next)text='Worker synced. No new reminders are queued. Make sure an active challenge allows reminders and that Daily challenge or Incomplete day is on; already-sent reminders won’t repeat.';
+ if(report.subscriptionExpired===true)text='The push provider rejected this browser subscription. Reopen online or tap Sync now to retry repairing it.';
+ else if(!report.next)text='Worker synced. No new reminders are queued. Make sure an active challenge allows reminders and that Daily challenge or Incomplete day is on; already-sent reminders won’t repeat.';
  else if(!Number.isFinite(report.alarm))text='Worker has '+report.queued+' queued reminders but no alarm. Tap Sync now again.';
- else text='Worker confirmed '+report.queued+' queued '+(report.queued===1?'reminder':'reminders')+'. Next: '+kindName(report.next.kind)+' at '+formattedDue(report.next.due)+'.';
+ else text='Worker confirmed '+report.queued+' queued '+(report.queued===1?'reminder':'reminders')+'. Next: '+kindName(report.next.kind)+(report.next.catchUp?' catch-up due now (originally ':' at ')+formattedDue(report.next.due)+(report.next.catchUp?').':'.');
  if(report.today){
   for(const kind of ['daily','incomplete']){
    const item=report.today[kind];
    if(!item)continue;
-   text+=' '+kindName(kind)+' today: '+(item.queued?'queued for '+formattedDue(item.due):item.alreadySent?'already sent by the Worker':'not queued')+'.';
+   text+=' '+kindName(kind)+' today: '+(item.queued?(item.catchUp?'catch-up queued (originally '+formattedDue(item.due)+')':'queued for '+formattedDue(item.due)):item.alreadySent?'already sent by the Worker':'not queued')+'.';
   }
  }else if(jobs.some(j=>Number.isSafeInteger(j.rescheduledAt)))text+=' Update the Worker to support moving today’s reminder to a new time.';
  if(report.next?.retryAt)text+=' Retry scheduled for '+formattedDue(report.next.retryAt)+'.';
  if(Number.isFinite(report.serverTime)&&Math.abs(Date.now()-report.serverTime)>120000)text+=' The device clock differs from the Worker by over two minutes; check automatic date and time.';
- if(report.last)text+=' Last '+kindName(report.last.kind).toLowerCase()+' at '+formattedDue(report.last.due)+' '+deliveryText(report.last)+'.';
+ if(report.last)text+=' '+(report.repairedPreviousSubscription&&report.last.status==='subscription-expired'?'Previous ':'Last ')+kindName(report.last.kind).toLowerCase()+' at '+formattedDue(report.last.due)+' '+deliveryText(report.last)+(report.last.catchUp?' after subscription recovery':'')+'.';
  if(report.test)text+=' Scheduled test at '+formattedDue(report.test.due)+' '+(report.test.status?deliveryText(report.test):'is queued')+'.';
  return text+timezone;
 }

@@ -48,3 +48,9 @@ For development, run `node push-worker/runtime-tests/run.mjs` from the repositor
 - **Test in 1 minute** uses the same Worker alarm as live reminders, and does not need an active challenge. Close the app or lock the device and watch for **30 Days of… · Scheduled test**. If needed, reopen and tap **Sync now** to see whether the provider accepted the scheduled test. Provider acceptance does not prove the phone displayed it.
 
 Changing a reminder to a different, future time on the same local day allows a fresh send even if that kind already fired. An unchanged time, a normal sync, or a move to a past time does not reset the already-sent guard. **Sync now** reports today's Daily challenge and Incomplete day queue status separately. This needs both the current site and the current Worker.
+
+### Recovering an expired subscription
+
+When a scheduled reminder gets a confirmed HTTP 404 or 410 from its push provider, the Worker stops using that exact endpoint. Open the app online; the next sync, including one on an ordinary reopen, tries to restore the browser subscription using the existing pairing. If restoration needs a browser gesture, use **Sync now**. This does not change challenge progress, reminder settings, or pairing keys. It cannot repair a closed app before the browser can provide a new subscription.
+
+A confirmed failed reminder may catch up once if it is still eligible on the same local day and the original time still matches. A late daily catch-up stops when the later incomplete reminder is due (if enabled); all catch-ups stop by local midnight. Normal reminders still expire after 15 minutes, and old, edited, completed, or already-delivered reminders do not replay. The Worker retains only a short-lived fingerprint of the expired endpoint and generic failed reminder times for this check.
